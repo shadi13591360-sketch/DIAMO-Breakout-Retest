@@ -1,0 +1,339 @@
+//@version=6
+indicator("DIAMO Breakout Retest", shorttitle="DIAMO-BR", overlay=true, max_lines_count=500, max_boxes_count=500, max_labels_count=500, max_bars_back=5000)
+
+// ═══════════ تنظیمات ═══════════
+tzChoice = input.string("Tehran (UTC+3:30)", "تایم‌زون", options=["Tehran (UTC+3:30)", "UTC", "London", "New York", "Exchange timezone (symbol)"], group="عمومی")
+originH  = input.int(2,  "ساعت مبدا", 0, 23, group="عمومی")
+originM  = input.int(30, "دقیقه مبدا", 0, 59, group="عمومی")
+weekDay  = input.string("Monday", "روز شروع هفته", options=["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"], group="عمومی")
+basis    = input.string("Wick (high/low)", "تعیین سقف/کف بر اساس", options=["Close", "Wick (high/low)"], group="عمومی")
+secInput = input.string("30", "تایم‌فریم داده‌ی روزانه/هفتگی", options=["5", "15", "30", "60"], group="عمومی")
+
+// اندازه‌ی محدوده (درصد از کل کندل)
+zMin1 = input.float(20.0, "1H حداقل %", 0, 100, 5, group="اندازه‌ی محدوده")
+zMax1 = input.float(50.0, "1H حداکثر %", 0, 100, 5, group="اندازه‌ی محدوده")
+zMin4 = input.float(20.0, "4H حداقل %", 0, 100, 5, group="اندازه‌ی محدوده")
+zMax4 = input.float(50.0, "4H حداکثر %", 0, 100, 5, group="اندازه‌ی محدوده")
+zMinD = input.float(20.0, "D حداقل %",  0, 100, 5, group="اندازه‌ی محدوده")
+zMaxD = input.float(50.0, "D حداکثر %",  0, 100, 5, group="اندازه‌ی محدوده")
+zMinW = input.float(20.0, "W حداقل %",  0, 100, 5, group="اندازه‌ی محدوده")
+zMaxW = input.float(50.0, "W حداکثر %",  0, 100, 5, group="اندازه‌ی محدوده")
+
+// گروه‌ها
+use1     = input.bool(true, "فعال‌سازی 1H", group="گروه‌ها")
+use4     = input.bool(true, "فعال‌سازی 4H", group="گروه‌ها")
+useD     = input.bool(true, "فعال‌سازی D",  group="گروه‌ها")
+useW     = input.bool(true, "فعال‌سازی W",  group="گروه‌ها")
+usePrev2 = input.bool(true, "استفاده از بازه‌ی قبلی ۲", group="گروه‌ها")
+
+// ─── تنظیمات معامله ───
+stopPipsIn     = input.float(10.0, "فاصله‌ی استاپ پشت محدوده (پیپ) — پیش‌فرض ۱۰ = ۱ دلار روی طلا", minval=0, group="معامله")
+entryOffsetIn  = input.float(0.0,  "آفست نقطه‌ی ورود از وسط کندل سقف/کف (پیپ)", group="معامله")
+rrMultIn       = input.float(2.0,  "ضریب ریوارد (R)", minval=0.1, step=0.1, group="معامله")
+beAtRIn        = input.float(1.0,  "انتقال استاپ به ورود در چند R", minval=0, step=0.1, group="معامله")
+waitMinIn      = input.int(60,     "مدت اعتبار اورد (دقیقه) — پیش‌فرض ۶۰ = ۱ ساعت", minval=1, group="معامله")
+maxZoneIn      = input.int(2,      "حداکثر سیگنال روی هر محدوده", minval=1, group="معامله")
+approachPipsIn = input.float(10.0, "فاصله‌ی نزدیک شدن به محدوده (پیپ)", minval=0, group="معامله")
+pipManual      = input.float(0.0,  "اندازه‌ی پیپ (۰ = خودکار: طلا ۰.۱)", minval=0, step=0.01, group="معامله")
+
+// ─── نمایش ───
+showZones  = input.bool(true, "نمایش محدوده‌ها", group="نمایش")
+showPend   = input.bool(true, "نمایش اوردهای معلق", group="نمایش")
+showTrades = input.bool(true, "نمایش معاملات باز", group="نمایش")
+showArrow  = input.bool(true, "نمایش فلش هنگام سیگنال", group="نمایش")
+colTop     = input.color(color.rgb(255, 80, 80), "رنگ سقف", group="نمایش")
+colBot     = input.color(color.rgb(80, 200, 80), "رنگ کف", group="نمایش")
+
+// ═══════════ ثابت‌ها ═══════════
+HOUR_MS = 3600000
+DAY_MS  = 24 * HOUR_MS
+WEEK_MS = 7 * DAY_MS
+wdOff   = weekDay == "Monday" ? 0 : weekDay == "Tuesday" ? 1 : weekDay == "Wednesday" ? 2 : weekDay == "Thursday" ? 3 : weekDay == "Friday" ? 4 : weekDay == "Saturday" ? 5 : 6
+
+tz = switch tzChoice
+    "Tehran (UTC+3:30)"          => "Asia/Tehran"
+    "UTC"                        => "UTC"
+    "London"                     => "Europe/London"
+    "New York"                   => "America/New_York"
+    "Exchange timezone (symbol)" => syminfo.timezone
+    => "UTC"
+
+secTF   = timeframe.in_seconds() < int(str.tonumber(secInput)) * 60 ? secInput : timeframe.period
+tkU = str.upper(syminfo.ticker)
+pip = pipManual > 0 ? pipManual : (str.contains(tkU, "XAU") or str.contains(tkU, "GOLD") ? 0.1 : syminfo.mintick * 10)
+
+// ═══════════ توابع کمکی ═══════════
+zoneSize(float sz, float lo, float hi) => math.min(math.max(sz, math.min(lo, hi)), math.max(lo, hi))
+hInnerOf(float tip, float bd, float rg, float mn, float mx) => tip - zoneSize(tip - bd, rg * mn / 100, rg * mx / 100)
+lInnerOf(float tip, float bd, float rg, float mn, float mx) => tip + zoneSize(bd - tip, rg * mn / 100, rg * mx / 100)
+
+// وسط کندل سقف/کف (نقطه‌ی ورود اورد لیمیت)
+hMidOf(float tip, float rg) => tip - rg / 2
+lMidOf(float tip, float rg) => tip + rg / 2
+
+// ═══════════ ردیابی محدوده (همان ARYA) ═══════════
+track(int lenMs, bool isWeek) =>
+    anchorT = timestamp(tz, 2020, 1, isWeek ? 6 + wdOff : 1, originH, originM, 0)
+    var float firstT = na
+    var array<float> rec = array.new<float>()
+    var float cIdx = na
+    var float hiW = na, var float loW = na, var float mHi = na, var float mLo = na
+    var float hTip = na, var float hBd = na, var float hRg = na
+    var float lTip = na, var float lBd = na, var float lRg = na
+    var float hT = na, var float lT = na
+    if na(firstT)
+        firstT := time
+    idx = math.floor((time - anchorT) / lenMs)
+    if na(cIdx) or idx != cIdx
+        if not na(cIdx) and not na(hiW)
+            stIdx = anchorT + cIdx * lenMs
+            array.push(rec, cIdx)
+            array.push(rec, hiW)
+            array.push(rec, loW)
+            array.push(rec, hT)
+            array.push(rec, hTip)
+            array.push(rec, hBd)
+            array.push(rec, hRg)
+            array.push(rec, lT)
+            array.push(rec, lTip)
+            array.push(rec, lBd)
+            array.push(rec, lRg)
+            array.push(rec, firstT <= stIdx ? 1.0 : 0.0)
+            if array.size(rec) > 48
+                for j = 1 to 12
+                    array.shift(rec)
+        cIdx := idx
+        hiW := na, loW := na, mHi := na, mLo := na
+        hTip := na, hBd := na, hRg := na
+        lTip := na, lBd := na, lRg := na
+        hT := na, lT := na
+    hiW := na(hiW) ? high : math.max(hiW, high)
+    loW := na(loW) ? low  : math.min(loW, low)
+    metricHi = basis == "Close" ? close : high
+    metricLo = basis == "Close" ? close : low
+    if na(mHi) or metricHi > mHi
+        mHi := metricHi, hTip := high, hBd := math.max(open, close), hRg := high - low, hT := time
+    if na(mLo) or metricLo < mLo
+        mLo := metricLo, lTip := low, lBd := math.min(open, close), lRg := high - low, lT := time
+    curOk = firstT <= anchorT + cIdx * lenMs
+    float c0hi = curOk ? hiW : na, float c0lo = curOk ? loW : na
+    float c0hT = curOk ? hT : na, float c0hTip = curOk ? hTip : na, float c0hBd = curOk ? hBd : na, float c0hRg = curOk ? hRg : na
+    float c0lT = curOk ? lT : na, float c0lTip = curOk ? lTip : na, float c0lBd = curOk ? lBd : na, float c0lRg = curOk ? lRg : na
+    float r1hi = na, float r1lo = na, float r1hT = na, float r1hTip = na, float r1hBd = na, float r1hRg = na, float r1lT = na, float r1lTip = na, float r1lBd = na, float r1lRg = na
+    float r2hi = na, float r2lo = na, float r2hT = na, float r2hTip = na, float r2hBd = na, float r2hRg = na, float r2lT = na, float r2lTip = na, float r2lBd = na, float r2lRg = na
+    sz = int(array.size(rec) / 12)
+    if sz > 0
+        for r = 0 to sz - 1
+            b = r * 12
+            if array.get(rec, b + 11) == 1.0
+                ri = array.get(rec, b)
+                if ri == cIdx - 1
+                    r1hi := array.get(rec, b+1), r1lo := array.get(rec, b+2)
+                    r1hT := array.get(rec, b+3), r1hTip := array.get(rec, b+4), r1hBd := array.get(rec, b+5), r1hRg := array.get(rec, b+6)
+                    r1lT := array.get(rec, b+7), r1lTip := array.get(rec, b+8), r1lBd := array.get(rec, b+9), r1lRg := array.get(rec, b+10)
+                if ri == cIdx - 2
+                    r2hi := array.get(rec, b+1), r2lo := array.get(rec, b+2)
+                    r2hT := array.get(rec, b+3), r2hTip := array.get(rec, b+4), r2hBd := array.get(rec, b+5), r2hRg := array.get(rec, b+6)
+                    r2lT := array.get(rec, b+7), r2lTip := array.get(rec, b+8), r2lBd := array.get(rec, b+9), r2lRg := array.get(rec, b+10)
+    [c0hi, c0lo, c0hT, c0hTip, c0hBd, c0hRg, c0lT, c0lTip, c0lBd, c0lRg, r1hi, r1lo, r1hT, r1hTip, r1hBd, r1hRg, r1lT, r1lTip, r1lBd, r1lRg, r2hi, r2lo, r2hT, r2hTip, r2hBd, r2hRg, r2lT, r2lTip, r2lBd, r2lRg]
+
+// ═══════════ دریافت داده‌ی چهار گروه ═══════════
+[wk0hT, wk0hTip, wk0hBd, wk0hRg, wk0lT, wk0lTip, wk0lBd, wk0lRg, wk1hTip, wk1hBd, wk1hRg, wk1lTip, wk1lBd, wk1lRg, wk2hTip, wk2hBd, wk2hRg, wk2lTip, wk2lBd, wk2lRg] = request.security(syminfo.tickerid, secTF, track(WEEK_MS, true), lookahead=barmerge.lookahead_off)
+[dy0hT, dy0hTip, dy0hBd, dy0hRg, dy0lT, dy0lTip, dy0lBd, dy0lRg, dy1hTip, dy1hBd, dy1hRg, dy1lTip, dy1lBd, dy1lRg, dy2hTip, dy2hBd, dy2hRg, dy2lTip, dy2lBd, dy2lRg] = request.security(syminfo.tickerid, secTF, track(DAY_MS, false), lookahead=barmerge.lookahead_off)
+[q0hT, q0hTip, q0hBd, q0hRg, q0lT, q0lTip, q0lBd, q0lRg, q1hTip, q1hBd, q1hRg, q1lTip, q1lBd, q1lRg, q2hTip, q2hBd, q2hRg, q2lTip, q2lBd, q2lRg] = track(4 * HOUR_MS, false)
+[h0hT, h0hTip, h0hBd, h0hRg, h0lT, h0lTip, h0lBd, h0lRg, h1hTip, h1hBd, h1hRg, h1lTip, h1lBd, h1lRg, h2hTip, h2hBd, h2hRg, h2lTip, h2lBd, h2lRg] = track(HOUR_MS, false)
+
+// ═══════════ نوع اورد و آرایه‌ها ═══════════
+type Ord
+    int    id
+    string key
+    string grp
+    bool   isSell
+    bool   isRetest
+    float  entry
+    float  stop
+    float  tp1
+    float  tp2
+    int    tCreated
+    int    barCreated
+    bool   filled
+    bool   beSet
+    float  curStop
+    bool   closed
+    string result
+    line   lEnt
+    line   lStop
+    line   lTP2
+    label  lb
+    box    bRisk
+    box    bRew
+
+var array<Ord> orders = array.new<Ord>()
+var int nextId = 1
+var map<string, int> zoneCreated = map.new<string, int>()
+
+newOrder(string key, string grp, bool isSell, bool isRetest, float entry, float stop) =>
+    float r = math.abs(stop - entry)
+    Ord o = Ord.new(id=nextId, key=key, grp=grp, isSell=isSell, isRetest=isRetest, entry=entry, stop=stop, tp1=isSell ? entry - r * beAtRIn : entry + r * beAtRIn, tp2=isSell ? entry - r * rrMultIn : entry + r * rrMultIn, tCreated=time, barCreated=bar_index, curStop=stop)
+    nextId += 1
+    array.push(orders, o)
+    int cnt = nz(map.get(zoneCreated, key)) + 1
+    map.put(zoneCreated, key, cnt)
+    o
+
+// آیا روی این محدوده اورد باز (فیل‌نشده یا معامله‌ی باز) وجود دارد؟
+hasActiveAny(string key) =>
+    bool f = false
+    n = array.size(orders)
+    if n > 0
+        for i = 0 to n - 1
+            Ord o = array.get(orders, i)
+            if o.key == key and not o.closed
+                f := true
+                break
+    f
+
+// ═══════════ منطق محدوده ═══════════
+// ورود = وسط کندل سقف/کف (نه وسط محدوده)
+evalZone(string grp, bool isHigh, float tip, float rg, bool enabled) =>
+    if enabled and not na(tip) and not na(rg) and rg > 0
+        string key = grp + "|" + str.tostring(tip, format.mintick) + (isHigh ? "T" : "B")
+        int created = nz(map.get(zoneCreated, key))
+        if created < maxZoneIn and not hasActiveAny(key)
+            float inner  = isHigh ? hInnerOf(tip, tip - rg, rg, isHigh ? zMin1 : zMin1, isHigh ? zMax1 : zMax1) : tip  // placeholder
+            float apD    = approachPipsIn * pip
+            float stopD  = stopPipsIn * pip
+            float entD   = entryOffsetIn * pip
+
+            bool broken   = isHigh ? close > tip : close < tip
+            bool approach = isHigh ? (close < tip and tip - close <= apD) : (close > tip and close - tip <= apD)
+
+            if broken or approach
+                // نقطه ورود: وسط کندل سقف/کف
+                float entry = isHigh ? hMidOf(tip, rg) + entD : lMidOf(tip, rg) - entD
+                float stop  = isHigh ? tip + stopD : tip - stopD
+                bool retest = broken
+                Ord o = newOrder(key, grp, isHigh, retest, entry, stop)
+                if showPend
+                    o.lEnt := line.new(bar_index, entry, bar_index + 30, entry, color=isHigh ? colTop : colBot, style=retest ? line.style_dashed : line.style_dotted, width=1)
+                    o.lb   := label.new(bar_index, isHigh ? entry + 6 * pip : entry - 6 * pip, grp + (isHigh ? (retest ? " RETEST SELL @ " : " SELL @ ") : (retest ? " RETEST BUY @ " : " BUY @ ")) + str.tostring(entry, format.mintick), style=isHigh ? label.style_label_down : label.style_label_up, color=isHigh ? color.new(color.red, 20) : color.new(color.green, 20), textcolor=color.white, size=size.small)
+                if showArrow
+                    label.new(bar_index, isHigh ? tip + 10 * pip : tip - 10 * pip, isHigh ? "▼" : "▲", style=label.style_none, color=isHigh ? colTop : colBot, textcolor=isHigh ? colTop : colBot, size=size.large)
+                alert(grp + " | " + (isHigh ? "SELL" : "BUY") + (retest ? " RETEST" : "") + " | ورود " + str.tostring(entry, format.mintick) + " | استاپ " + str.tostring(stop, format.mintick) + " | TP2 " + str.tostring(o.tp2, format.mintick), alert.freq_once_per_bar)
+
+// ─── فراخوانی برای همه‌ی محدوده‌ها (روی کندل‌های ۱ دقیقه) ───
+if barstate.isconfirmed
+    if useW
+        evalZone("W", true,  wk1hTip, wk1hRg, true)
+        evalZone("W", false, wk1lTip, wk1lRg, true)
+        if usePrev2
+            evalZone("W", true,  wk2hTip, wk2hRg, true)
+            evalZone("W", false, wk2lTip, wk2lRg, true)
+    if useD
+        evalZone("D", true,  dy1hTip, dy1hRg, true)
+        evalZone("D", false, dy1lTip, dy1lRg, true)
+        if usePrev2
+            evalZone("D", true,  dy2hTip, dy2hRg, true)
+            evalZone("D", false, dy2lTip, dy2lRg, true)
+    if use4 and timeframe.in_seconds() * 1000 <= 4 * HOUR_MS
+        evalZone("4H", true,  q1hTip, q1hRg, true)
+        evalZone("4H", false, q1lTip, q1lRg, true)
+        if usePrev2
+            evalZone("4H", true,  q2hTip, q2hRg, true)
+            evalZone("4H", false, q2lTip, q2lRg, true)
+    if use1 and timeframe.in_seconds() * 1000 <= HOUR_MS
+        evalZone("1H", true,  h1hTip, h1hRg, true)
+        evalZone("1H", false, h1lTip, h1lRg, true)
+        if usePrev2
+            evalZone("1H", true,  h2hTip, h2hRg, true)
+            evalZone("1H", false, h2lTip, h2lRg, true)
+
+// ═══════════ پردازش اوردها (روی هر کندل ۱ دقیقه) ═══════════
+if barstate.isconfirmed
+    n = array.size(orders)
+    if n > 0
+        for i = n - 1 to 0
+            Ord o = array.get(orders, i)
+            // تایم‌اوت اورد معلق
+            if not o.filled and not o.closed
+                if time - o.tCreated >= waitMinIn * 60000
+                    o.closed := true
+                    o.result := "TIMEOUT"
+            // پر شدن اورد (لمس قیمت ورود)
+            if not o.filled and not o.closed
+                bool hit = o.isSell ? high >= o.entry : low <= o.entry
+                if hit
+                    o.filled := true
+                    if showTrades
+                        o.bRisk := box.new(bar_index, math.max(o.entry, o.curStop), bar_index + 1, math.min(o.entry, o.curStop), border_color=na, bgcolor=color.new(color.red, 80))
+                        o.bRew  := box.new(bar_index, math.max(o.entry, o.tp2),     bar_index + 1, math.min(o.entry, o.tp2),     border_color=na, bgcolor=color.new(color.green, 80))
+            // مدیریت معامله
+            if o.filled and not o.closed
+                bool stopHit = o.isSell ? high >= o.curStop : low <= o.curStop
+                bool tp2Hit  = o.isSell ? low  <= o.tp2     : high >= o.tp2
+                bool beHit   = o.isSell ? low  <= o.tp1     : high >= o.tp1
+                if stopHit
+                    o.closed := true
+                    o.result := o.beSet ? "BE" : "SL"
+                else if tp2Hit
+                    o.closed := true
+                    o.result := "TP2"
+                else if beHit and not o.beSet
+                    o.beSet := true
+                    o.curStop := o.entry
+                if showTrades and not o.closed
+                    if not na(o.bRisk)
+                        box.set_right(o.bRisk, bar_index)
+                        box.set_right(o.bRew, bar_index)
+            // پاک‌سازی
+            if o.closed
+                if not na(o.lEnt)
+                    line.delete(o.lEnt)
+                if not na(o.lb)
+                    label.delete(o.lb)
+                if not na(o.bRisk)
+                    box.delete(o.bRisk)
+                if not na(o.bRew)
+                    box.delete(o.bRew)
+                array.remove(orders, i)
+
+// ═══════════ نمایش محدوده‌ها ═══════════
+var array<line> zlines = array.new<line>()
+var array<label> zlabs = array.new<label>()
+
+if barstate.islast
+    if array.size(zlines) > 0
+        for l in zlines
+            line.delete(l)
+        array.clear(zlines)
+    if array.size(zlabs) > 0
+        for l in zlabs
+            label.delete(l)
+        array.clear(zlabs)
+
+    if showZones
+        drawZone(string grp, float tip, float rg, float mn, float mx, color c, bool isHigh) =>
+            if not na(tip) and not na(rg) and rg > 0
+                float inner = isHigh ? hInnerOf(tip, tip - rg, rg, mn, mx) : lInnerOf(tip, tip + rg, rg, mn, mx)
+                float mid   = isHigh ? hMidOf(tip, rg) : lMidOf(tip, rg)
+                array.push(zlines, line.new(bar_index - 50, tip,   bar_index + 20, tip,   color=color.new(c, 40), style=line.style_dashed, width=1))
+                array.push(zlines, line.new(bar_index - 50, inner, bar_index + 20, inner, color=color.new(c, 40), style=line.style_dashed, width=1))
+                array.push(zlines, line.new(bar_index - 50, mid,   bar_index + 20, mid,   color=color.new(color.yellow, 30), style=line.style_dotted, width=1))
+                array.push(zlabs, label.new(bar_index + 20, mid, grp, style=label.style_label_left, color=color.new(c, 80), textcolor=c, size=size.tiny))
+        if useW
+            drawZone("W", wk1hTip, wk1hRg, zMinW, zMaxW, colTop, true)
+            drawZone("W", wk1lTip, wk1lRg, zMinW, zMaxW, colBot, false)
+        if useD
+            drawZone("D", dy1hTip, dy1hRg, zMinD, zMaxD, colTop, true)
+            drawZone("D", dy1lTip, dy1lRg, zMinD, zMaxD, colBot, false)
+        if use4 and timeframe.in_seconds() * 1000 <= 4 * HOUR_MS
+            drawZone("4H", q1hTip, q1hRg, zMin4, zMax4, colTop, true)
+            drawZone("4H", q1lTip, q1lRg, zMin4, zMax4, colBot, false)
+        if use1 and timeframe.in_seconds() * 1000 <= HOUR_MS
+            drawZone("1H", h1hTip, h1hRg, zMin1, zMax1, colTop, true)
+            drawZone("1H", h1lTip, h1lRg, zMin1, zMax1, colBot, false)
+
+// ═══════════ هشدار تایم‌فریم ═══════════
+var table tfWarn = table.new(position.top_center, 1, 1, bgcolor=color.new(color.red, 20), frame_color=color.red, frame_width=2)
+if barstate.islast and timeframe.in_seconds() != 60
+    table.cell(tfWarn, 0, 0, "⚠ DIAMO-BR روی تایم‌فریم ۱ دقیقه اجرا شود (فعلی: " + timeframe.period + ")", text_color=color.white, text_size=size.normal)
